@@ -1,0 +1,227 @@
+/***************************************************   
+ * ESP32 Smart Watering System with Presets + OLED Dashboard
+ * Features:
+ *  - Auto watering based on soil + plant preset
+ *  - Manual override mode (V4 switch)
+ *  - In manual mode, Pump controlled by V7 button
+ *  - Physical button to change plant preset
+ *  - OLED UI: Soil % + small bar, Plant type, Pump state at bottom
+ *  - Pump status shows Auto/ON/OFF
+ ***************************************************/
+
+#define BLYNK_TEMPLATE_ID "TMPL6riZ4bIJf"
+#define BLYNK_TEMPLATE_NAME "Smart Watering System"
+
+#include <WiFi.h>
+#include <Wire.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_GFX.h>
+#include <DHT.h>
+#include <BlynkSimpleEsp32.h>
+
+// ---------- WiFi & Blynk Credentials ----------
+const char* ssid = "Maker'sVolt";
+const char* pass = "12343210";
+char auth[] = "sH8goI9y_JuOtuEtrK50HBylRIrV8y0n"; 
+
+// ---------- OLED Setup ----------
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// ---------- Sensor Pins ----------
+#define DHTPIN 25
+#define DHTTYPE DHT11
+DHT dht(DHTPIN, DHTTYPE);
+
+#define SOIL_PIN 34    
+#define RELAY_PIN 19   
+#define PRESET_BUTTON 15  // Physical button to change plant preset
+
+// ---------- Soil Calibration ----------
+const int dryValue = 3800;  
+const int wetValue = 1200;  
+
+// ---------- Variables ----------
+int soilPercent = 0;
+float temperature = 0;
+float humidity = 0;
+
+int moistureThreshold = 30; 
+String plantType = "Succulent"; 
+String wateringStatus = "OFF"; // will show Auto/ON/OFF
+
+bool manualMode = false;   // controlled by V4
+bool manualPump = false;   // controlled by V7 in manual mode
+
+int currentPreset = 1;     // default preset = Succulent
+bool lastButtonState = HIGH;
+
+BlynkTimer timer;
+
+// ---------- OLED Dashboard ----------
+void updateOLED() {
+  display.clearDisplay();
+
+  // Title
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(25, 0);
+  display.println("Smart Watering");
+
+  // Temperature & Humidity
+  display.setTextSize(1);
+  display.setCursor(0, 12);
+  display.print("T:");
+  display.print(temperature, 0);
+  display.print((char)247);
+  display.print("C  ");
+  display.print("H:");
+  display.print(humidity, 0);
+  display.println("%");
+
+  // Soil % and small bar
+  display.setCursor(0, 24);
+  display.print("Soil:");
+  display.print(soilPercent);
+  display.println("%");
+
+  int barWidth = map(soilPercent, 0, 100, 0, 40);
+  display.drawRect(60, 24, 40, 8, SSD1306_WHITE);
+  display.fillRect(60, 24, barWidth, 8, SSD1306_WHITE);
+
+  // Plant Type
+  display.setCursor(0, 38);
+  display.print("Type: ");
+  display.print(plantType);
+
+  // Pump state and mode at bottom
+  display.setCursor(0, 54);
+  display.print("Pump: ");
+  display.print(wateringStatus);
+  display.print(" (");
+  display.print(manualMode ? "Manual" : "Auto");
+  display.println(")");
+
+  display.display();
+}
+
+// ---------- Function to Read Sensors ----------
+void sendSensorData() {
+  // Soil Moisture
+  int soilValue = analogRead(SOIL_PIN);
+  soilPercent = map(soilValue, dryValue, wetValue, 0, 100);
+  soilPercent = constrain(soilPercent, 0, 100);
+
+  // DHT11 Sensor
+  humidity = dht.readHumidity();
+  temperature = dht.readTemperature();
+  if (isnan(humidity) || isnan(temperature)) {
+    Serial.println("DHT read error");
+    humidity = 0; temperature = 0;
+  }
+
+  // Send to Blynk App
+  Blynk.virtualWrite(V1, temperature);
+  Blynk.virtualWrite(V2, humidity);
+  Blynk.virtualWrite(V3, soilPercent);
+
+  // -------- Pump Control --------
+  if (manualMode) {
+    if (manualPump) {
+      digitalWrite(RELAY_PIN, HIGH);  
+      wateringStatus = "ON";
+    } else {
+      digitalWrite(RELAY_PIN, LOW); 
+      wateringStatus = "OFF";
+    }
+  } else {
+    // Auto mode
+    if (soilPercent < moistureThreshold) {
+      digitalWrite(RELAY_PIN, HIGH);  
+      wateringStatus = "Auto";
+    } else {
+      digitalWrite(RELAY_PIN, LOW); 
+      wateringStatus = "OFF";
+    }
+  }
+
+  // Send Pump Status to App
+  Blynk.virtualWrite(V5, wateringStatus);
+
+  // Update OLED
+  updateOLED();
+}
+
+// ---------- Physical Preset Button ----------
+void checkPresetButton() {
+  bool reading = digitalRead(PRESET_BUTTON);
+  
+  // Detect button press (transition HIGH → LOW)
+  if (lastButtonState == HIGH && reading == LOW) {
+    // Cycle preset
+    currentPreset = (currentPreset + 1) % 4; // 0..3
+    Blynk.virtualWrite(V6, currentPreset);   // Update Blynk app
+
+    // Apply preset settings
+    switch (currentPreset) {
+      case 0: moistureThreshold = 20; plantType = "Cactus"; break;
+      case 1: moistureThreshold = 30; plantType = "Succulent"; break;
+      case 2: moistureThreshold = 40; plantType = "Flowering Plant"; break;
+      case 3: moistureThreshold = 50; plantType = "Fruiting Plant"; break;
+    }
+    manualMode = false; // return to auto when preset changes
+  }
+  
+  lastButtonState = reading;
+}
+
+// ---------- Blynk Controls ----------
+BLYNK_WRITE(V4) {  
+  manualMode = param.asInt();  // 1 = Manual mode ON, 0 = Auto mode
+}
+
+BLYNK_WRITE(V7) {  
+  manualPump = param.asInt();  // Pump control in manual mode
+}
+
+BLYNK_WRITE(V6) {  // Plant Preset Selector from Blynk
+  int preset = param.asInt();
+  currentPreset = preset;
+
+  switch (preset) {
+    case 0: moistureThreshold = 20; plantType = "Cactus"; break;
+    case 1: moistureThreshold = 30; plantType = "Succulent"; break;
+    case 2: moistureThreshold = 40; plantType = "Flowering Plant"; break;
+    case 3: moistureThreshold = 50; plantType = "Fruiting Plant"; break;
+    default: moistureThreshold = 30; plantType = "Default"; break;
+  }
+  manualMode = false; // return to auto when preset changes
+}
+
+// ---------- Setup ----------
+void setup() {
+  Serial.begin(115200);
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("SSD1306 allocation failed"));
+    for (;;);
+  }
+  display.clearDisplay();
+
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, LOW); // OFF at start
+  pinMode(PRESET_BUTTON, INPUT_PULLUP); // Use internal pull-up resistor
+
+  dht.begin();
+  Blynk.begin(auth, ssid, pass);
+
+  timer.setInterval(2000L, sendSensorData); // Update every 2s
+}
+
+// ---------- Loop ----------
+void loop() {
+  Blynk.run();
+  timer.run();
+  checkPresetButton();  // Check physical button
+}
